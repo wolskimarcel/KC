@@ -1,0 +1,154 @@
+#!/bin/bash
+
+# Safe exit the script without crashing or shutting down the terminal
+safe_exit() {
+    if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+        kill -INT $$  # Stop the script but not the session when sourced
+    else
+        exit 1  # Standard exit
+    fi
+}
+
+# File to store the path
+CONFIG_FILE="$HOME/.env_path_config"
+
+# Function to update the shell config files
+update_shell_config() {
+    for file in ~/.zshrc ~/.bashrc ~/.bash_profile; do
+        if [ -f "$file" ]; then
+            # Backup copy
+            cp "$file" "$file.bak"
+            # Delete last line containing 'export KUBECONFIG='
+            awk '{ buffer[NR] = $0; if (/export KUBECONFIG=/) last_kubeconfig = NR }
+                 END { for (i = 1; i <= NR; i++) if (i != last_kubeconfig) print buffer[i] }' "$file" > "${file}.tmp"
+            mv "${file}.tmp" "$file"
+        fi
+    done
+
+    # Condition for different OS/shell
+    if [[ "$SHELL" =~ "zsh" ]]; then
+        echo "export KUBECONFIG=$KUBECONFIG" >> ~/.zshrc
+    elif [[ "$SHELL" =~ "bash" ]]; then
+        echo "export KUBECONFIG=$KUBECONFIG" | tee -a ~/.bashrc ~/.bash_profile
+    fi
+
+    echo
+    echo "Now using kubeconfig: $KUBECONFIG"
+    echo
+}
+
+# Check number of arguments
+if [ "$#" -lt 1 ]; then
+    if [ -f "$CONFIG_FILE" ]; then
+        # Read the directory path from the config file
+        # Please note that directory is same as ENVIRONMENTS_PATH
+        directory=$(cat "$CONFIG_FILE")
+        
+        # Check if the path is an actual directory
+        if [ -d "$directory" ]; then
+            count=1
+            files=()
+            echo "Available files:"
+            # List files in the directory
+            for file in "$directory"/*; do
+                if [ -f "$file" ]; then
+                    echo "$count. $(basename "$file")"
+                    files+=("$file")
+                    ((count++))
+                fi
+            done
+            
+            # Ask user for file selection
+            echo "Enter the number of the file you want to choose:"
+            read selection
+            
+            # Validate the user input and store the selected file name
+            if [[ "$selection" -gt 0 && "$selection" -le "${#files[@]}" ]]; then
+                C_name=$(basename "${files[$selection]}")
+                echo "You have selected: $C_name"
+                
+                export KUBECONFIG="$directory/$C_name"
+                
+                # Update shell configuration files
+                update_shell_config
+                
+                kubectl get pod
+                safe_exit
+            else
+                echo "Invalid selection."
+                safe_exit
+            fi
+        else
+            echo "Path in $CONFIG_FILE is not a directory."
+            safe_exit
+        fi
+    else
+        echo "Usage: kc *AD auth command* ..."
+        safe_exit
+    fi
+fi
+
+# Initialize or verify the environment path
+if [ -f "$CONFIG_FILE" ]; then
+    ENVIRONMENTS_PATH=$(cat "$CONFIG_FILE")
+else
+    # Ask the user for the path
+    echo "Please provide a path for the envs folder (e.g., 'Desktop' or 'Documents/Environments'):"
+    read -r USER_PATH
+    
+    # Modify the path with leading '/' and appending '/envs'
+    ENVIRONMENTS_PATH="$HOME/${USER_PATH}/envs"
+    
+    # Confirm the choice and save
+    echo "You chose the path: $ENVIRONMENTS_PATH. Do you want to save it? (y/n)"
+    read -r CONFIRMATION
+    
+    if [ "$CONFIRMATION" != "y" ]; then
+        echo "The path was not saved. Please run the script again to provide a different one."
+        safe_exit
+    fi
+
+    # Save the modified path to the config file
+    echo "$ENVIRONMENTS_PATH" > "$CONFIG_FILE"
+    echo "Config file .env_path_config saved at: $HOME"
+fi
+
+# Create folder for all env files if it doesn't exist
+if [ ! -d "$ENVIRONMENTS_PATH" ]; then
+    mkdir -p "$ENVIRONMENTS_PATH"
+    echo "Folder has been created in: $ENVIRONMENTS_PATH"
+else
+    # Find and delete all .kubeconfig files older than 21 days
+    find "$ENVIRONMENTS_PATH" -name '*.kubeconfig' -mtime +21 -type f -exec rm {} \;
+fi
+
+# Execute command and save output
+FULL_PATH="$ENVIRONMENTS_PATH/new.txt"
+"$@" > "$FULL_PATH" 2>/dev/null
+
+# Check if command output is valid
+if [ ! -s "$FULL_PATH" ]; then
+    echo "File is empty/wrong command"
+    safe_exit
+fi
+
+C_name=$(grep "^current-context:" "$FULL_PATH" | awk '{print $2}')
+
+# Check if C_name is empty
+if [ -z "$C_name" ]; then
+    echo "'Cluster_name' not found!"
+    safe_exit
+fi
+
+mv "$FULL_PATH" "$ENVIRONMENTS_PATH/$C_name.kubeconfig"
+
+echo
+echo "File saved as: $C_name.kubeconfig"
+echo
+
+export KUBECONFIG="$ENVIRONMENTS_PATH/$C_name.kubeconfig"
+
+# Update shell configuration files
+update_shell_config
+
+kubectl get pod
